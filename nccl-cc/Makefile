@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -Wall -std=c99 -g
+CFLAGS = -Wall -Wno-unused-function -std=c99 -g
 RV_CC = riscv64-linux-gnu-gcc
 RV_FLAGS = -march=rv32im -mabi=ilp32 -nostdlib -static
 ARM_CC = arm-linux-gnueabihf-gcc
