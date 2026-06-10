@@ -173,6 +173,9 @@ void codegen_rv(Node *prog);
 /* codegen_arm.c (L94) */
 void codegen_arm(Node *prog);
 
+/* codegen_x86.c */
+void codegen_x86(Node *prog);
+
 /* preprocess.c (L92) */
 char *preprocess(char *input);
 void preprocess_add_define(const char *name, const char *value);

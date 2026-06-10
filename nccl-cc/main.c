@@ -38,12 +38,15 @@ int main(int argc, char *argv[])
 
     /* Parse command-line options */
     int use_arm = 0;
+    int use_x86 = 0;
     int preprocess_only = 0;
     const char *source = NULL;
     const char *outfile = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-target=arm") == 0) {
             use_arm = 1;
+        } else if (strcmp(argv[i], "-target=x86") == 0) {
+            use_x86 = 1;
         } else if (strcmp(argv[i], "-S") == 0) {
             ; /* compile-only mode (default behavior) */
         } else if (strcmp(argv[i], "-E") == 0) {
@@ -106,7 +109,9 @@ int main(int argc, char *argv[])
     Node *prog = parse(tokens);
 
     /* Stage 3: Code generation */
-    if (use_arm)
+    if (use_x86)
+        codegen_x86(prog);
+    else if (use_arm)
         codegen_arm(prog);
     else
         codegen_rv(prog);

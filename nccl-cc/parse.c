@@ -369,12 +369,49 @@ static Node *parse_shift(void)
     return n;
 }
 
+/* Pointer-aware add: if one side is ptr/array, scale the integer side */
+static Node *new_ptr_add(Node *lhs, Node *rhs)
+{
+    /* lhs is pointer-like: scale rhs */
+    if (lhs->kind == ND_VAR && lhs->var && lhs->var->ty &&
+        is_pointer_like(lhs->var->ty)) {
+        int esz = ptr_elem_size(lhs->var->ty);
+        if (esz > 1)
+            rhs = new_binary(ND_MUL, rhs, new_num(esz));
+    }
+    /* rhs is pointer-like: scale lhs (num + ptr) */
+    else if (rhs->kind == ND_VAR && rhs->var && rhs->var->ty &&
+             is_pointer_like(rhs->var->ty)) {
+        int esz = ptr_elem_size(rhs->var->ty);
+        if (esz > 1)
+            lhs = new_binary(ND_MUL, lhs, new_num(esz));
+    }
+    return new_binary(ND_ADD, lhs, rhs);
+}
+
+/* Pointer-aware sub: ptr - int needs scaling, ptr - ptr returns element count */
+static Node *new_ptr_sub(Node *lhs, Node *rhs)
+{
+    /* ptr - int: scale rhs */
+    if (lhs->kind == ND_VAR && lhs->var && lhs->var->ty &&
+        is_pointer_like(lhs->var->ty)) {
+        /* only scale if rhs is NOT also pointer-like */
+        if (!(rhs->kind == ND_VAR && rhs->var && rhs->var->ty &&
+              is_pointer_like(rhs->var->ty))) {
+            int esz = ptr_elem_size(lhs->var->ty);
+            if (esz > 1)
+                rhs = new_binary(ND_MUL, rhs, new_num(esz));
+        }
+    }
+    return new_binary(ND_SUB, lhs, rhs);
+}
+
 static Node *parse_additive(void)
 {
     Node *n = parse_multiplicative();
     while (1) {
-        if (consume("+")) { n = new_binary(ND_ADD, n, parse_multiplicative()); continue; }
-        if (consume("-")) { n = new_binary(ND_SUB, n, parse_multiplicative()); continue; }
+        if (consume("+")) { n = new_ptr_add(n, parse_multiplicative()); continue; }
+        if (consume("-")) { n = new_ptr_sub(n, parse_multiplicative()); continue; }
         break;
     }
     return n;
@@ -474,10 +511,16 @@ static Node *parse_postfix(void)
 {
     Node *n = parse_primary();
     while (1) {
-        /* array subscript a[i] -> *(a + i) */
+        /* array subscript a[i] -> *(a + i * elem_size) */
         if (consume("[")) {
             Node *idx = parse_expr();
             skip("]");
+            /* scale index by element size for pointer arithmetic */
+            int elem_sz = 4;
+            if (n->var && n->var->ty)
+                elem_sz = ptr_elem_size(n->var->ty);
+            if (elem_sz > 1)
+                idx = new_binary(ND_MUL, idx, new_num(elem_sz));
             n = new_binary(ND_ADD, n, idx);
             Node *deref = new_node(ND_DEREF);
             deref->lhs = n;
@@ -817,12 +860,14 @@ static Node *parse_stmt(void)
                 body_cur = body_cur->next;
 
                 /* then: a[i] = expr for each element */
+                int elem_sz = ty->base ? ty->base->size : 4;
                 int idx = 0;
                 for (Node *e = init_head.next; e && idx < arr_len; e = e->next, idx++) {
                     Node *var_ref = new_node(ND_VAR);
                     snprintf(var_ref->name, 63, "%.*s", len, name);
                     var_ref->var = v;
-                    Node *index_node = new_num(idx);
+                    /* scale index by element size for correct byte offset */
+                    Node *index_node = new_num(idx * elem_sz);
                     Node *addr = new_binary(ND_ADD, var_ref, index_node);
                     Node *deref = new_node(ND_DEREF);
                     deref->lhs = addr;

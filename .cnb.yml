@@ -1,0 +1,44 @@
+# =============================================================================
+# CNB 云原生构建 + 云开发环境配置
+# 仓库: NCCL.codes (新概念C语言 - 代码实现)
+# =============================================================================
+
+# ===== 云原生开发环境 (点击"起飞"时使用) =====
+$:
+  vscode:
+    - docker:
+        build: .ide/Dockerfile
+      services:
+        - vscode
+      stages:
+        - name: build nccl-cc
+          script: |
+            cd nccl-cc && make
+            echo "✅ nccl-cc compiled. Run 'make test' to verify."
+
+# ===== 云构建流水线 (push 到 master 时自动触发) =====
+master:
+  push:
+    - docker:
+        build: .ide/Dockerfile
+      stages:
+        - name: compile nccl-cc
+          script: |
+            echo "=== Building nccl-cc compiler ==="
+            cd nccl-cc && make
+            echo "✅ nccl-cc build success"
+
+        - name: run tests (x86-64 native)
+          script: |
+            echo "=== Running test suite via x86-64 backend (native, no QEMU) ==="
+            cd nccl-cc && make test-x86
+
+        - name: run tests (RISC-V)
+          script: |
+            echo "=== Running test suite via RISC-V backend + QEMU ==="
+            cd nccl-cc && make test
+
+        - name: verify ARM backend
+          script: |
+            echo "=== Verifying ARM backend (asm generation only) ==="
+            cd nccl-cc && make test-arm
