@@ -273,8 +273,14 @@ static void gen_expr_x86(Node *node)
     pop("%rcx");
 
     switch (node->kind) {
-    case ND_ADD: printf("    addl %%ecx, %%eax\n"); break;
-    case ND_SUB: printf("    subl %%ecx, %%eax\n"); break;
+    case ND_ADD:
+        printf("    movslq %%ecx, %%rcx\n");
+        printf("    addq %%rcx, %%rax\n");
+        break;
+    case ND_SUB:
+        printf("    movslq %%ecx, %%rcx\n");
+        printf("    subq %%rcx, %%rax\n");
+        break;
     case ND_MUL: printf("    imull %%ecx, %%eax\n"); break;
     case ND_DIV:
         printf("    cltd\n");
