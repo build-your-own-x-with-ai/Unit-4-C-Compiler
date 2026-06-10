@@ -17,6 +17,12 @@ Var *globals = NULL;      /* L85: global variable list */
 int str_count = 0;        /* L86: string literal counter */
 static int parse_errors = 0;  /* error counter for recovery mode */
 
+/* forward declarations */
+static Node *new_node(int kind);
+static Node *new_binary(int kind, Node *lhs, Node *rhs);
+static Node *new_num(int val);
+static Var *find_var(const char *name, int len);
+
 static int equal(const char *s)
 {
     return tok->len == (int)strlen(s) && strncmp(tok->loc, s, tok->len) == 0;
@@ -435,7 +441,6 @@ static Node *parse_unary(void)
             tok = tok->next;
         } else {
             /* sizeof(expr) — try to get type from variable */
-            Token *saved = tok;
             if (tok->kind == TK_IDENT) {
                 Var *v = find_var(tok->loc, tok->len);
                 if (v && v->ty) sz = v->ty->size;
@@ -530,7 +535,9 @@ static Node *parse_primary(void)
     /* L86: string literal */
     if (tok->kind == TK_STRING) {
         Node *n = new_node(ND_STR);
-        n->str_val = strndup(tok->loc, tok->len);
+        n->str_val = malloc(tok->len + 1);
+        memcpy(n->str_val, tok->loc, tok->len);
+        n->str_val[tok->len] = '\0';
         n->str_id = str_count++;
         tok = tok->next;
         return n;

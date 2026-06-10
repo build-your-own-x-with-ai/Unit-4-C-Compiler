@@ -37,6 +37,10 @@ static void pop(const char *reg)
     printf("    addi sp, sp, 4\n");
 }
 
+/* forward declarations */
+static void gen_expr(Node *node);
+static void gen_stmt(Node *node);
+
 /* L77: generate address of lvalue into a0 */
 static void gen_addr(Node *node)
 {
