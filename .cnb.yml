@@ -17,7 +17,7 @@ $:
             echo "✅ nccl-cc compiled. Run 'make test' to verify."
 
 # ===== 云构建流水线 (push 到 master 时自动触发) =====
-master:
+main:
   push:
     - docker:
         build: .ide/Dockerfile
