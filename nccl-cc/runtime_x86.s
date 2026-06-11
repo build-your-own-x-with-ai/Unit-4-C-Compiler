@@ -1,7 +1,11 @@
-# runtime_x86.s - x86-64 runtime stubs for nccl-cc
+# runtime_x86.s - x86-64 runtime stubs for nccl-cc (LINUX ONLY)
 #
 # Provides: _start, putchar, print_int, printf
-# Links with compiled output to create standalone x86-64 executables.
+# Links with compiled output to create standalone x86-64 executables:
+#   gcc -nostdlib -static out.s runtime_x86.s
+#
+# NOTE: macOS forbids raw syscalls / custom _start; on macOS link
+# against libc instead (cc out.s) and use the real printf.
 #
 # Linux x86-64 syscall convention:
 #   syscall number in %rax
@@ -40,17 +44,19 @@ print_int:
     movq %rsp, %rbp
     pushq %rbx
     subq $16, %rsp
-    movl %edi, -4(%rbp)    # save n
+    # saved %rbx lives at -8(%rbp); keep n BELOW it — storing at
+    # -4(%rbp) would overwrite the upper half of the saved register
+    movl %edi, -12(%rbp)   # save n
 
     # handle negative
     testl %edi, %edi
     jge .pi_pos
     movl $45, %edi          # '-'
     call putchar
-    negl -4(%rbp)
+    negl -12(%rbp)
 
 .pi_pos:
-    movl -4(%rbp), %eax
+    movl -12(%rbp), %eax
     cltd
     movl $10, %ecx
     idivl %ecx              # eax = n/10, edx = n%10
@@ -86,15 +92,17 @@ printf:
     pushq %r15
     subq $48, %rsp
 
-    # save potential args (rsi, rdx, rcx, r8, r9)
-    movq %rsi, -48(%rbp)
-    movq %rdx, -40(%rbp)
-    movq %rcx, -32(%rbp)
-    movq %r8, -24(%rbp)
-    movq %r9, -16(%rbp)
+    # save potential args (rsi, rdx, rcx, r8, r9).
+    # callee-saved regs occupy -8..-40(%rbp); the arg array must live
+    # strictly below them or popq would restore clobbered values
+    movq %rsi, -88(%rbp)
+    movq %rdx, -80(%rbp)
+    movq %rcx, -72(%rbp)
+    movq %r8, -64(%rbp)
+    movq %r9, -56(%rbp)
 
     movq %rdi, %r12         # r12 = fmt string pointer
-    leaq -48(%rbp), %r13    # r13 = pointer to saved args
+    leaq -88(%rbp), %r13    # r13 = pointer to saved args
     xorl %r14d, %r14d       # r14 = arg index
 
 .pf_loop:
@@ -153,17 +161,8 @@ printf:
     jmp .pf_str_loop
 
 .pf_char:
-    # literal character: check for backslash escape
-    cmpl $92, %eax          # '\'
-    jne .pf_putc
-
-    incq %r12
-    movzbl (%r12), %eax
-    cmpl $110, %eax         # 'n'
-    jne .pf_putc
-    movl $10, %eax          # newline
-
-.pf_putc:
+    # literal character (escape sequences are already decoded
+    # by the compiler's tokenizer - bytes here are real bytes)
     movl %eax, %edi
     call putchar
 

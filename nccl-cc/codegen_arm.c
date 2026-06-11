@@ -11,16 +11,20 @@
  *   s0     →  fp (r11, frame pointer)
  *   ret    →  bx lr
  *   call   →  bl
- *   li     →  mov / ldr =imm
+ *   li     →  movw/movt pair
  *   lw/sw  →  ldr/str
  *   lb/sb  →  ldrb/strb
  *   beqz   →  cmp + beq
- */
+ *
+ * Constants and symbol addresses are materialized with movw/movt
+ * (ARMv7 16-bit immediate moves) instead of the `ldr rX, =value`
+ * literal-pool pseudo: pools live in .text within ±4KB of the load,
+ * and long generated functions overflow that range unless .ltorg
+ * islands are sprinkled around — a footgun the fuzzer actually hit. */
 #include "nccl_cc.h"
 
 static int label_count = 0;
 static const char *cur_fn_name;
-static int cur_fn_stack;
 
 /* break/continue loop context stack (mirrors codegen_rv.c) */
 #define MAX_LOOP_DEPTH 32
@@ -32,6 +36,62 @@ static int loop_depth = 0;
 #define MAX_STRINGS 256
 static struct { int id; char *val; } arm_strings[MAX_STRINGS];
 static int arm_nstrings = 0;
+
+/* Load a 32-bit constant: movw sets the low half (zeroing the top),
+ * movt fills the high half only when needed. */
+static void load_imm(const char *reg, int val)
+{
+    unsigned u = (unsigned)val;
+    printf("    movw %s, #%u\n", reg, u & 0xffff);
+    if (u >> 16)
+        printf("    movt %s, #%u\n", reg, u >> 16);
+}
+
+/* Load the address of a symbol (global variable / string literal). */
+static void load_sym_addr(const char *reg, const char *sym)
+{
+    printf("    movw %s, #:lower16:%s\n", reg, sym);
+    printf("    movt %s, #:upper16:%s\n", reg, sym);
+}
+
+/* Can v be encoded as an ARM data-processing immediate? Those are an
+ * 8-bit value rotated right by an even amount - sub/add/cmp all use
+ * this format, NOT the +-4095 of ldr/str. */
+static int arm_imm_ok(unsigned v)
+{
+    for (int rot = 0; rot < 32; rot += 2) {
+        unsigned rotated = (rot == 0) ? v : ((v << rot) | (v >> (32 - rot)));
+        if (rotated <= 0xff)
+            return 1;
+    }
+    return 0;
+}
+
+/* Materialize `fp - offset` into reg. Offsets that don't fit the
+ * rotated-immediate format go through ip (r12), the AAPCS scratch
+ * register that survives nothing and clobbers nobody. */
+static void addr_of_local(const char *reg, int offset)
+{
+    if (arm_imm_ok((unsigned)offset)) {
+        printf("    sub %s, fp, #%d\n", reg, offset);
+    } else {
+        load_imm("ip", offset);
+        printf("    sub %s, fp, ip\n", reg);
+    }
+}
+
+/* Store reg (width-aware) into the local at fp-offset. ldr/str
+ * immediates are 12-bit (+-4095) - a DIFFERENT limit than sub's. */
+static void store_local(const char *reg, int offset, int size)
+{
+    const char *op = (size == 1) ? "strb" : "str";
+    if (offset <= 4095) {
+        printf("    %s %s, [fp, #-%d]\n", op, reg, offset);
+    } else {
+        addr_of_local("ip", offset);
+        printf("    %s %s, [ip]\n", op, reg);
+    }
+}
 
 static void push_arm(void)
 {
@@ -48,17 +108,45 @@ static void pop_arm(const char *reg)
 static void gen_expr_arm(Node *node);
 static void gen_stmt_arm(Node *node);
 
+/* Load a value of type ty from the address in r0 (char→ldrsb sign-
+ * extended, int/pointer→4 bytes on ARM32). Arrays/structs: address only. */
+static void load_val(Type *ty)
+{
+    if (ty && (ty->kind == TY_ARRAY || ty->kind == TY_STRUCT))
+        return;
+    if (ty && ty->size == 1)
+        printf("    ldrsb r0, [r0]\n");
+    else
+        printf("    ldr r0, [r0]\n");
+}
+
+/* Store the value in r0 (of type ty) to the address in r1. */
+static void store_val(Type *ty)
+{
+    if (ty && ty->size == 1)
+        printf("    strb r0, [r1]\n");
+    else
+        printf("    str r0, [r1]\n");
+}
+
 static void gen_addr_arm(Node *node)
 {
     if (node->kind == ND_VAR) {
         if (node->var->is_global)
-            printf("    ldr r0, =%s\n", node->var->name);
+            load_sym_addr("r0", node->var->name);
         else
-            printf("    sub r0, fp, #%d\n", node->var->offset);
+            addr_of_local("r0", node->var->offset);
         return;
     }
     if (node->kind == ND_DEREF) {
         gen_expr_arm(node->lhs);
+        return;
+    }
+    /* struct member as lvalue: base address + member offset */
+    if (node->kind == ND_MEMBER) {
+        gen_addr_arm(node->lhs);
+        if (node->member && node->member->offset)
+            printf("    add r0, r0, #%d\n", node->member->offset);
         return;
     }
     fprintf(stderr, "arm codegen: not an lvalue\n");
@@ -70,25 +158,22 @@ static void gen_expr_arm(Node *node)
     if (!node) return;
 
     if (node->kind == ND_NUM) {
-        printf("    ldr r0, =%d\n", node->val);
+        load_imm("r0", node->val);
         return;
     }
 
-    /* variable load: char uses ldrb, array returns address */
+    /* variable load (width from the annotated type) */
     if (node->kind == ND_VAR) {
         gen_addr_arm(node);
-        if (node->var && node->var->ty && node->var->ty->kind == TY_ARRAY)
-            return;
-        if (node->var && node->var->ty && node->var->ty->kind == TY_CHAR)
-            printf("    ldrb r0, [r0]\n");
-        else
-            printf("    ldr r0, [r0]\n");
+        load_val(node->ty ? node->ty : (node->var ? node->var->ty : NULL));
         return;
     }
 
     /* string literal: load address from .rodata label */
     if (node->kind == ND_STR) {
-        printf("    ldr r0, =.LA_str_%d\n", node->str_id);
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), ".LA_str_%d", node->str_id);
+        load_sym_addr("r0", lbl);
         if (arm_nstrings < MAX_STRINGS) {
             arm_strings[arm_nstrings].id = node->str_id;
             arm_strings[arm_nstrings].val = node->str_val;
@@ -118,34 +203,21 @@ static void gen_expr_arm(Node *node)
         return;
     }
 
-    /* struct member access */
+    /* struct member access: shared address path + typed load */
     if (node->kind == ND_MEMBER) {
-        gen_addr_arm(node->lhs);
-        if (node->lhs->var && node->lhs->var->ty &&
-            node->lhs->var->ty->kind == TY_STRUCT) {
-            for (Member *m = node->lhs->var->ty->members; m; m = m->next) {
-                if (strcmp(m->name, node->name) == 0) {
-                    if (m->offset)
-                        printf("    add r0, r0, #%d\n", m->offset);
-                    break;
-                }
-            }
-        }
-        printf("    ldr r0, [r0]\n");
+        gen_addr_arm(node);
+        load_val(node->ty);
         return;
     }
 
-    /* assignment: char uses strb */
+    /* assignment (store width follows the lvalue's type) */
     if (node->kind == ND_ASSIGN) {
         gen_addr_arm(node->lhs);
         push_arm();
         gen_expr_arm(node->rhs);
         pop_arm("r1");
-        if (node->lhs->var && node->lhs->var->ty &&
-            node->lhs->var->ty->kind == TY_CHAR)
-            printf("    strb r0, [r1]\n");
-        else
-            printf("    str r0, [r1]\n");
+        store_val(node->lhs->ty ? node->lhs->ty
+                                : (node->lhs->var ? node->lhs->var->ty : NULL));
         return;
     }
 
@@ -153,7 +225,8 @@ static void gen_expr_arm(Node *node)
     if (node->kind == ND_VAR_DECL) {
         if (node->lhs) {
             gen_expr_arm(node->lhs);
-            printf("    str r0, [fp, #-%d]\n", node->var->offset);
+            store_local("r0", node->var->offset,
+                        (node->var && node->var->ty) ? node->var->ty->size : 4);
         }
         return;
     }
@@ -164,19 +237,18 @@ static void gen_expr_arm(Node *node)
         return;
     }
 
-    /* dereference */
+    /* dereference (load width = the pointed-to type) */
     if (node->kind == ND_DEREF) {
         gen_expr_arm(node->lhs);
-        printf("    ldr r0, [r0]\n");
+        load_val(node->ty);
         return;
     }
 
-    /* type cast (ND_CAST): evaluate inner expression, truncate if needed */
+    /* type cast: (char)x sign-extends, matching ldrsb semantics */
     if (node->kind == ND_CAST) {
         gen_expr_arm(node->lhs);
-        /* if casting to char, mask to 8 bits */
-        if (node->var && node->var->ty && node->var->ty->kind == TY_CHAR)
-            printf("    and r0, r0, #0xff\n");
+        if (node->ty && node->ty->kind == TY_CHAR)
+            printf("    sxtb r0, r0\n");
         return;
     }
 
@@ -397,7 +469,7 @@ static void gen_stmt_arm(Node *node)
         int case_num = 0;
         for (Node *c = node->cases; c; c = c->next, case_num++) {
             if (c->kind == ND_CASE) {
-                printf("    ldr r1, =%d\n", c->case_val);
+                load_imm("r1", c->case_val);
                 printf("    cmp r0, r1\n");
                 printf("    beq .LA_case_%d_%d\n", lbl, case_num);
             }
@@ -411,11 +483,12 @@ static void gen_stmt_arm(Node *node)
             printf("    b .LA_case_%d_%d\n", lbl, def_num);
         else
             printf("    b .LA_brk_%d\n", lbl);
-        /* generate case bodies */
+        /* generate case bodies (each body is a statement LIST) */
         case_num = 0;
         for (Node *c = node->cases; c; c = c->next, case_num++) {
             printf(".LA_case_%d_%d:\n", lbl, case_num);
-            gen_stmt_arm(c->body);
+            for (Node *s = c->body; s; s = s->next)
+                gen_stmt_arm(s);
         }
         printf(".LA_brk_%d:\n", lbl);
         loop_depth--;
@@ -456,7 +529,6 @@ static void gen_function_arm(Node *fn)
     if (fn->kind != ND_FUNC) return;
 
     cur_fn_name = fn->name;
-    cur_fn_stack = fn->stack_size + 16;
 
     printf("\n.globl %s\n", fn->name);
     printf("%s:\n", fn->name);
@@ -464,13 +536,21 @@ static void gen_function_arm(Node *fn)
     /* prologue */
     printf("    push {fp, lr}\n");
     printf("    mov fp, sp\n");
-    printf("    sub sp, sp, #%d\n", fn->stack_size);
+    if (arm_imm_ok((unsigned)fn->stack_size)) {
+        printf("    sub sp, sp, #%d\n", fn->stack_size);
+    } else {
+        load_imm("ip", fn->stack_size);
+        printf("    sub sp, sp, ip\n");
+    }
 
-    /* store params r0-r3 */
+    /* store params r0-r3 (width-aware) */
     int i = 0;
     for (Node *p = fn->params; p && i < 4; p = p->next, i++) {
-        if (p->var)
-            printf("    str r%d, [fp, #-%d]\n", i, p->var->offset);
+        if (!p->var) continue;
+        char reg[4];
+        snprintf(reg, sizeof(reg), "r%d", i);
+        store_local(reg, p->var->offset,
+                    (p->var->ty) ? p->var->ty->size : 4);
     }
 
     gen_stmt_arm(fn->body);
@@ -497,10 +577,12 @@ void codegen_arm(Node *prog)
             printf("    .word %d\n", v->init_val);
     }
 
-    /* .text section for functions */
+    /* .text section for functions.
+     * armv7ve includes the integer divide extension — plain armv7-a
+     * would reject the sdiv instruction at assembly time. */
     printf("\n.text\n");
     printf(".syntax unified\n");
-    printf(".arch armv7-a\n");
+    printf(".arch armv7ve\n");
     for (Node *fn = prog->body; fn; fn = fn->next)
         gen_function_arm(fn);
 
@@ -509,7 +591,13 @@ void codegen_arm(Node *prog)
         printf("\n.section .rodata\n");
         for (int i = 0; i < arm_nstrings; i++) {
             printf(".LA_str_%d:\n", arm_strings[i].id);
-            printf("    .string \"%s\"\n", arm_strings[i].val);
+            printf("    .string ");
+            emit_escaped_string(arm_strings[i].val);
+            printf("\n");
         }
     }
+
+    /* non-executable stack note ('@' starts a comment in ARM asm,
+     * so the type must be spelled %progbits here) */
+    printf("\n.section .note.GNU-stack,\"\",%%progbits\n");
 }

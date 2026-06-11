@@ -65,14 +65,38 @@ static char *read_line(char **pp)
     return line;
 }
 
-/* Expand macros in a line (simple word replacement) */
+/* Expand macros in a line (simple word replacement).
+ * Words inside string literals, character literals and // comments
+ * must NOT be replaced — #define n 3 would otherwise corrupt "n=%d". */
 static void expand_macros(char *line, char *out, int outsize)
 {
     char *p = line;
     char *o = out;
     char *end = out + outsize - 1;
+    int in_str = 0; /* 0 outside, or the active quote char: '"' / '\'' */
 
     while (*p && o < end) {
+        if (in_str) {
+            if (*p == '\\' && p[1]) { /* copy escape sequences verbatim */
+                *o++ = *p++;
+                if (o < end) *o++ = *p++;
+                continue;
+            }
+            if (*p == in_str)
+                in_str = 0;
+            *o++ = *p++;
+            continue;
+        }
+        if (*p == '"' || *p == '\'') {
+            in_str = *p;
+            *o++ = *p++;
+            continue;
+        }
+        if (*p == '/' && p[1] == '/') { /* rest of line is a comment */
+            while (*p && o < end)
+                *o++ = *p++;
+            break;
+        }
         if (isalpha(*p) || *p == '_') {
             char word[64];
             int wlen = 0;
@@ -100,23 +124,33 @@ static void expand_macros(char *line, char *out, int outsize)
     *o = '\0';
 }
 
-/* Expand a function-like macro: NAME(arg1, arg2, ...)
- * Returns expanded string or NULL if not a function-like macro */
-static char *expand_func_macro(const char *name, char *args_start)
+/* Skip lines of a conditional block until the matching #else (when
+ * stop_at_else is set, at nesting level 1) or the matching #endif.
+ * Returns 1 when stopped at #else, 0 otherwise. */
+static int skip_cond_block(char **pp, int stop_at_else)
 {
-    /* For now, look for macros defined as NAME(params) body
-     * This is a simplified implementation */
-    for (int i = 0; i < nmacros; i++) {
-        if (strcmp(macros[i].name, name) != 0) continue;
-        /* Check if macro value looks like it has parameters */
-        /* Simple approach: if the macro was defined with () in the value,
-         * treat it as a textual replacement */
-        return NULL; /* Not yet a function-like macro */
+    int depth = 1;
+    char *line;
+    while ((line = read_line(pp)) != NULL) {
+        char *sl = line;
+        while (*sl == ' ' || *sl == '\t') sl++;
+        if (strncmp(sl, "#ifdef", 6) == 0 || strncmp(sl, "#ifndef", 7) == 0) {
+            depth++;
+        } else if (strncmp(sl, "#else", 5) == 0 && depth == 1 && stop_at_else) {
+            free(line);
+            return 1;
+        } else if (strncmp(sl, "#endif", 6) == 0) {
+            depth--;
+            if (depth == 0) { free(line); return 0; }
+        }
+        free(line);
     }
-    return NULL;
+    return 0;
 }
 
-static const char *source_filename = "<stdin>";
+/* number of #ifdef/#ifndef branches we are currently EMITTING; when a
+ * matching #else shows up, its alternative branch must be skipped */
+static int cond_depth = 0;
 
 char *preprocess(char *input)
 {
@@ -128,10 +162,11 @@ char *preprocess(char *input)
     int line_num = 0;
 
     nmacros = 0;
+    cond_depth = 0;
 
     /* predefined macros */
     add_macro("__LINE__", "0"); /* will be updated per-line */
-    add_macro("__FILE__", source_filename);
+    add_macro("__FILE__", "\"<stdin>\""); /* a proper string literal */
 
     /* inject command-line -D macros */
     for (int i = 0; i < npredefines; i++)
@@ -198,7 +233,11 @@ char *preprocess(char *input)
                     strncpy(macros[i].value, lbuf, 255);
         }
 
-        /* #ifdef / #ifndef / #else / #endif — conditional compilation */
+        /* #ifdef / #ifndef / #else / #endif — conditional compilation.
+         * When the condition holds we emit the branch and remember it on
+         * cond_depth, so the matching #else knows to SKIP its alternative
+         * (previously both branches were emitted). When it fails we skip
+         * ahead; stopping at #else means emitting the alternative. */
         if (strncmp(l, "#ifdef", 6) == 0 && isspace(l[6])) {
             char *dp = l + 7;
             while (*dp == ' ' || *dp == '\t') dp++;
@@ -208,26 +247,11 @@ char *preprocess(char *input)
                 cname[cn++] = *dp++;
             cname[cn] = '\0';
             int defined = (find_macro(cname) != NULL);
-            if (!defined) {
-                /* skip until #else or #endif */
-                int depth = 1;
-                free(line);
-                while (depth > 0 && (line = read_line(&p)) != NULL) {
-                    char *sl = line;
-                    while (*sl == ' ' || *sl == '\t') sl++;
-                    if (strncmp(sl, "#ifdef", 6) == 0 || strncmp(sl, "#ifndef", 7) == 0)
-                        depth++;
-                    else if (strncmp(sl, "#else", 5) == 0 && depth == 1) {
-                        free(line);
-                        break; /* process the #else branch */
-                    }
-                    else if (strncmp(sl, "#endif", 6) == 0)
-                        depth--;
-                    free(line);
-                }
-                continue;
-            }
             free(line);
+            if (defined)
+                cond_depth++;
+            else if (skip_cond_block(&p, 1))
+                cond_depth++; /* now emitting the #else branch */
             continue;
         }
 
@@ -240,26 +264,27 @@ char *preprocess(char *input)
                 cname[cn++] = *dp++;
             cname[cn] = '\0';
             int defined = (find_macro(cname) != NULL);
-            if (defined) {
-                /* skip until #endif */
-                int depth = 1;
-                free(line);
-                while (depth > 0 && (line = read_line(&p)) != NULL) {
-                    char *sl = line;
-                    while (*sl == ' ' || *sl == '\t') sl++;
-                    if (strncmp(sl, "#ifdef", 6) == 0 || strncmp(sl, "#ifndef", 7) == 0)
-                        depth++;
-                    if (strncmp(sl, "#endif", 6) == 0)
-                        depth--;
-                    free(line);
-                }
-                continue;
-            }
             free(line);
+            if (!defined)
+                cond_depth++;
+            else if (skip_cond_block(&p, 1))
+                cond_depth++; /* now emitting the #else branch */
+            continue;
+        }
+
+        if (strncmp(l, "#else", 5) == 0) {
+            /* the taken branch was just emitted — skip the alternative */
+            free(line);
+            if (cond_depth > 0) {
+                skip_cond_block(&p, 0);
+                cond_depth--;
+            }
             continue;
         }
 
         if (strncmp(l, "#endif", 6) == 0) {
+            if (cond_depth > 0)
+                cond_depth--;
             free(line);
             continue;
         }

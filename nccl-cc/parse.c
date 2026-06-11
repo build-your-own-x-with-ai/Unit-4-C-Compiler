@@ -22,13 +22,16 @@ static Node *new_node(int kind);
 static Node *new_binary(int kind, Node *lhs, Node *rhs);
 static Node *new_num(int val);
 static Var *find_var(const char *name, int len);
+static int consume(const char *s);
 
 static int equal(const char *s)
 {
     return tok->len == (int)strlen(s) && strncmp(tok->loc, s, tok->len) == 0;
 }
 
-/* Print a parse error with context (token location and expected info) */
+/* Print a parse error with context (token location and expected info).
+ * A hard cap bounds error cascades: after enough noise the rest of
+ * the diagnostics would be garbage anyway, so give up cleanly. */
 static void error_token(Token *t, const char *fmt, ...)
 {
     fprintf(stderr, "\033[1;31merror\033[0m at L%d: ", t->line);
@@ -36,8 +39,15 @@ static void error_token(Token *t, const char *fmt, ...)
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
-    fprintf(stderr, "\n  got: '%.*s'\n", t->len, t->loc);
+    if (t->kind == TK_EOF)
+        fprintf(stderr, "\n  got: end of file\n");
+    else
+        fprintf(stderr, "\n  got: '%.*s'\n", t->len, t->loc);
     parse_errors++;
+    if (parse_errors >= 20) {
+        fprintf(stderr, "too many errors, giving up\n");
+        exit(1);
+    }
 }
 
 /* Skip tokens until we find ';' or '}' (error recovery point) */
@@ -58,20 +68,32 @@ static Node *error_recover(const char *msg)
     return new_node(ND_BLOCK); /* return empty node */
 }
 
+/* Consume the expected token or report and RECOVER - never exits.
+ * For a missing ';' we skip ahead to a statement boundary so a single
+ * typo doesn't drown the user in cascade errors; for any other token
+ * we stay put and let the caller's grammar continue from here (the
+ * global error cap in error_token bounds the cascade, and every
+ * list-parsing loop is EOF-guarded via until()). */
 static void skip(const char *s)
 {
-    if (!equal(s)) {
-        fprintf(stderr, "\033[1;31merror\033[0m at L%d: expected '%s', got '%.*s'\n",
-                tok->line, s, tok->len, tok->loc);
-        parse_errors++;
-        /* attempt recovery: if looking for ';', skip to next one */
-        if (strcmp(s, ";") == 0) {
-            skip_to_recovery();
-            return;
-        }
-        exit(1);
+    if (consume(s))
+        return;
+    error_token(tok, "expected '%s'", s);
+    if (strcmp(s, ";") == 0)
+        skip_to_recovery();
+}
+
+/* Loop guard for list parsing: keep going while the closing token has
+ * not arrived, but STOP (with a diagnostic) at end of file. Every
+ * `while (!equal("}"))`-style loop must use this so that an unclosed
+ * brace can never hang the compiler. */
+static int until(const char *end)
+{
+    if (tok->kind == TK_EOF) {
+        error_token(tok, "unexpected end of file: missing '%s'", end);
+        return 0;
     }
-    tok = tok->next;
+    return !equal(end);
 }
 
 static int consume(const char *s)
@@ -131,6 +153,56 @@ static Var *new_lvar(const char *name, int len, Type *ty)
 static struct { char name[64]; Type *ty; } struct_defs[MAX_STRUCTS];
 static int nstruct_defs = 0;
 
+/*===== Enum constant registry =====
+ * Enum constants are COMPILE-TIME constants: identifier lookup folds
+ * them straight into ND_NUM. (The previous implementation registered
+ * them as stack variables whose initializer was never emitted — reads
+ * returned uninitialized memory.) */
+#define MAX_ENUM_CONSTS 128
+static struct { char name[64]; int val; } enum_consts[MAX_ENUM_CONSTS];
+static int nenum_consts = 0;
+
+static int find_enum_const(const char *name, int len, int *out)
+{
+    for (int i = 0; i < nenum_consts; i++)
+        if ((int)strlen(enum_consts[i].name) == len &&
+            strncmp(enum_consts[i].name, name, len) == 0) {
+            *out = enum_consts[i].val;
+            return 1;
+        }
+    return 0;
+}
+
+/* Parse 'enum [Name] { A [= n], B, ... };' and register the constants.
+ * Used both inside functions and at the top level. */
+static Node *parse_enum_decl(void)
+{
+    if (tok->kind == TK_IDENT)
+        tok = tok->next; /* skip optional enum tag */
+    skip("{");
+    int enum_val = 0;
+    while (until("}")) {
+        char *ename = tok->loc;
+        int elen = tok->len;
+        tok = tok->next;
+        if (consume("=")) {
+            int neg = consume("-");
+            enum_val = neg ? -tok->val : tok->val;
+            tok = tok->next;
+        }
+        if (nenum_consts < MAX_ENUM_CONSTS) {
+            snprintf(enum_consts[nenum_consts].name, 63, "%.*s", elen, ename);
+            enum_consts[nenum_consts].val = enum_val;
+            nenum_consts++;
+        }
+        enum_val++;
+        if (!equal("}")) consume(",");
+    }
+    skip("}");
+    skip(";");
+    return new_node(ND_BLOCK); /* declarations emit no code */
+}
+
 static Type *find_struct(const char *name, int len)
 {
     for (int i = 0; i < nstruct_defs; i++)
@@ -161,11 +233,12 @@ static Type *parse_struct_type(void)
     skip("{");
     Type *sty = calloc(1, sizeof(Type));
     sty->kind = TY_STRUCT;
+    sty->align = 1;
     Member mhead = {0};
     Member *mcur = &mhead;
     int offset = 0;
 
-    while (!equal("}")) {
+    while (until("}")) {
         Type *mty;
         if (equal("int"))      { mty = ty_int(); tok = tok->next; }
         else if (equal("char")) { mty = ty_char(); tok = tok->next; }
@@ -178,15 +251,19 @@ static Type *parse_struct_type(void)
         snprintf(m->name, 63, "%.*s", tok->len, tok->loc);
         tok = tok->next;
         skip(";");
+        /* each member starts at an offset aligned to its own alignment
+         * (on LP64 a pointer member needs 8-byte alignment) */
+        offset = align_to(offset, mty->align);
         m->offset = offset;
         offset += mty->size;
-        offset = (offset + 3) & ~3; /* align to 4 */
+        if (sty->align < mty->align)
+            sty->align = mty->align;
         mcur->next = m;
         mcur = m;
     }
     skip("}");
     sty->members = mhead.next;
-    sty->size = (offset + 3) & ~3;
+    sty->size = align_to(offset, sty->align);
 
     /* register struct */
     snprintf(struct_defs[nstruct_defs].name, 63, "%.*s", slen, sname);
@@ -239,6 +316,65 @@ static Node *parse_primary(void);
 static Node *parse_compound(void);
 
 static Node *parse_ternary(void);
+static Node *new_add(Node *lhs, Node *rhs);
+static Node *new_sub(Node *lhs, Node *rhs);
+
+/*===== Compound assignment desugaring =====
+ * Naive `A op= B` -> `A = A op B` evaluates the lvalue A TWICE.
+ * With side effects inside A this is disastrous:
+ *     a[next()] += 1;      // would call next() twice!
+ * Standard fix (chibicc-style): capture the ADDRESS of A in a hidden
+ * temporary exactly once, then operate through it:
+ *     A op= B   =>   (tmp = &A, *tmp = *tmp op B)
+ * The hidden temp is a real stack slot with an empty name, so it can
+ * never collide with a user variable. Prefix and postfix ++/-- are
+ * built on the same helper. */
+
+static Node *new_var_ref(Var *v)
+{
+    Node *n = new_node(ND_VAR);
+    n->var = v;
+    strcpy(n->name, v->name);
+    add_type(n);
+    return n;
+}
+
+static Node *new_deref(Node *base)
+{
+    Node *n = new_node(ND_DEREF);
+    n->lhs = base;
+    add_type(n);
+    return n;
+}
+
+static Node *compound_assign(Node *lhs, int op, Node *rhs)
+{
+    add_type(lhs);
+    Var *tmp = new_lvar("", 0, ptr_to(lhs->ty));
+
+    Node *addr = new_node(ND_ADDR);
+    addr->lhs = lhs;
+    add_type(addr);
+
+    /* tmp = &A */
+    Node *capture = new_binary(ND_ASSIGN, new_var_ref(tmp), addr);
+    add_type(capture);
+
+    /* *tmp = *tmp op B   (new_add/new_sub keep pointer scaling) */
+    Node *inner;
+    if (op == ND_ADD)
+        inner = new_add(new_deref(new_var_ref(tmp)), rhs);
+    else if (op == ND_SUB)
+        inner = new_sub(new_deref(new_var_ref(tmp)), rhs);
+    else
+        inner = new_binary(op, new_deref(new_var_ref(tmp)), rhs);
+    Node *apply = new_binary(ND_ASSIGN, new_deref(new_var_ref(tmp)), inner);
+    add_type(apply);
+
+    Node *n = new_binary(ND_COMMA, capture, apply);
+    add_type(n);
+    return n;
+}
 
 /* Top-level expression: comma operator (lowest precedence) */
 static Node *parse_expr(void)
@@ -249,32 +385,34 @@ static Node *parse_expr(void)
     return n;
 }
 
-/* Assignment (right-associative) + compound assignment */
+/* Assignment (right-associative) + compound assignment.
+ * Compound forms go through compound_assign so the lvalue is
+ * evaluated exactly once (see the desugaring note above). */
 static Node *parse_assign(void)
 {
     Node *n = parse_ternary();
     if (consume("="))
         return new_binary(ND_ASSIGN, n, parse_assign());
     if (consume("+="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_ADD, n, parse_assign()));
+        return compound_assign(n, ND_ADD, parse_assign());
     if (consume("-="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_SUB, n, parse_assign()));
+        return compound_assign(n, ND_SUB, parse_assign());
     if (consume("*="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_MUL, n, parse_assign()));
+        return compound_assign(n, ND_MUL, parse_assign());
     if (consume("/="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_DIV, n, parse_assign()));
+        return compound_assign(n, ND_DIV, parse_assign());
     if (consume("%="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_MOD, n, parse_assign()));
+        return compound_assign(n, ND_MOD, parse_assign());
     if (consume("&="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_BITAND, n, parse_assign()));
+        return compound_assign(n, ND_BITAND, parse_assign());
     if (consume("|="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_BITOR, n, parse_assign()));
+        return compound_assign(n, ND_BITOR, parse_assign());
     if (consume("^="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_BITXOR, n, parse_assign()));
+        return compound_assign(n, ND_BITXOR, parse_assign());
     if (consume("<<="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_SHL, n, parse_assign()));
+        return compound_assign(n, ND_SHL, parse_assign());
     if (consume(">>="))
-        return new_binary(ND_ASSIGN, n, new_binary(ND_SHR, n, parse_assign()));
+        return compound_assign(n, ND_SHR, parse_assign());
     return n;
 }
 
@@ -369,49 +507,73 @@ static Node *parse_shift(void)
     return n;
 }
 
-/* Pointer-aware add: if one side is ptr/array, scale the integer side */
-static Node *new_ptr_add(Node *lhs, Node *rhs)
+/* Type-aware add (chibicc-style): annotate operands eagerly, then
+ * scale the integer side when the other side is a pointer/array.
+ * Works for ANY subexpression — (p+1)+1, f()+i, a[i]+j — not just
+ * direct variable references. */
+static Node *new_add(Node *lhs, Node *rhs)
 {
-    /* lhs is pointer-like: scale rhs */
-    if (lhs->kind == ND_VAR && lhs->var && lhs->var->ty &&
-        is_pointer_like(lhs->var->ty)) {
-        int esz = ptr_elem_size(lhs->var->ty);
+    add_type(lhs);
+    add_type(rhs);
+    Type *lt = decay_array(lhs->ty);
+    Type *rt = decay_array(rhs->ty);
+
+    /* int + ptr → canonicalize to ptr + int */
+    if (!is_pointer_like(lt) && is_pointer_like(rt)) {
+        Node *tn = lhs; lhs = rhs; rhs = tn;
+        Type *tt = lt; lt = rt; rt = tt;
+    }
+
+    /* ptr + int: scale the integer by element size */
+    if (is_pointer_like(lt) && !is_pointer_like(rt)) {
+        int esz = (lt->base) ? lt->base->size : 1;
         if (esz > 1)
             rhs = new_binary(ND_MUL, rhs, new_num(esz));
     }
-    /* rhs is pointer-like: scale lhs (num + ptr) */
-    else if (rhs->kind == ND_VAR && rhs->var && rhs->var->ty &&
-             is_pointer_like(rhs->var->ty)) {
-        int esz = ptr_elem_size(rhs->var->ty);
-        if (esz > 1)
-            lhs = new_binary(ND_MUL, lhs, new_num(esz));
-    }
-    return new_binary(ND_ADD, lhs, rhs);
+
+    Node *n = new_binary(ND_ADD, lhs, rhs);
+    add_type(n);
+    return n;
 }
 
-/* Pointer-aware sub: ptr - int needs scaling, ptr - ptr returns element count */
-static Node *new_ptr_sub(Node *lhs, Node *rhs)
+/* Type-aware sub: ptr - int scales, ptr - ptr yields element count */
+static Node *new_sub(Node *lhs, Node *rhs)
 {
-    /* ptr - int: scale rhs */
-    if (lhs->kind == ND_VAR && lhs->var && lhs->var->ty &&
-        is_pointer_like(lhs->var->ty)) {
-        /* only scale if rhs is NOT also pointer-like */
-        if (!(rhs->kind == ND_VAR && rhs->var && rhs->var->ty &&
-              is_pointer_like(rhs->var->ty))) {
-            int esz = ptr_elem_size(lhs->var->ty);
-            if (esz > 1)
-                rhs = new_binary(ND_MUL, rhs, new_num(esz));
+    add_type(lhs);
+    add_type(rhs);
+    Type *lt = decay_array(lhs->ty);
+    Type *rt = decay_array(rhs->ty);
+
+    /* ptr - ptr → (byte difference) / element size */
+    if (is_pointer_like(lt) && is_pointer_like(rt)) {
+        int esz = (lt->base) ? lt->base->size : 1;
+        Node *n = new_binary(ND_SUB, lhs, rhs);
+        n->ty = ty_int();
+        if (esz > 1) {
+            n = new_binary(ND_DIV, n, new_num(esz));
+            n->ty = ty_int();
         }
+        return n;
     }
-    return new_binary(ND_SUB, lhs, rhs);
+
+    /* ptr - int: scale the integer by element size */
+    if (is_pointer_like(lt)) {
+        int esz = (lt->base) ? lt->base->size : 1;
+        if (esz > 1)
+            rhs = new_binary(ND_MUL, rhs, new_num(esz));
+    }
+
+    Node *n = new_binary(ND_SUB, lhs, rhs);
+    add_type(n);
+    return n;
 }
 
 static Node *parse_additive(void)
 {
     Node *n = parse_multiplicative();
     while (1) {
-        if (consume("+")) { n = new_ptr_add(n, parse_multiplicative()); continue; }
-        if (consume("-")) { n = new_ptr_sub(n, parse_multiplicative()); continue; }
+        if (consume("+")) { n = new_add(n, parse_multiplicative()); continue; }
+        if (consume("-")) { n = new_sub(n, parse_multiplicative()); continue; }
         break;
     }
     return n;
@@ -455,38 +617,30 @@ static Node *parse_unary(void)
     /* L88: address-of and dereference */
     if (consume("&")) { Node *n = new_node(ND_ADDR); n->lhs = parse_unary(); return n; }
     if (consume("*")) { Node *n = new_node(ND_DEREF); n->lhs = parse_unary(); return n; }
-    /* prefix ++/-- : ++a => a = a + 1 */
+    /* prefix ++/-- : value is the NEW value; lvalue evaluated once */
     if (consume("++")) {
         Node *operand = parse_unary();
-        return new_binary(ND_ASSIGN, operand, new_binary(ND_ADD, operand, new_num(1)));
+        return compound_assign(operand, ND_ADD, new_num(1));
     }
     if (consume("--")) {
         Node *operand = parse_unary();
-        return new_binary(ND_ASSIGN, operand, new_binary(ND_SUB, operand, new_num(1)));
+        return compound_assign(operand, ND_SUB, new_num(1));
     }
-    /* sizeof */
+    /* sizeof — fully type-driven: sizeof(type) parses the type
+     * (pointers included, width = target_ptr_size), sizeof(expr)
+     * annotates the expression and reads its type. Arrays report
+     * their full size, matching C semantics. */
     if (consume("sizeof")) {
         skip("(");
-        int sz = 4; /* default int */
-        if (equal("int")) { sz = 4; tok = tok->next; }
-        else if (equal("char")) { sz = 1; tok = tok->next; }
-        else if (equal("struct")) {
-            /* sizeof(struct Name) */
-            tok = tok->next; /* skip 'struct' */
-            Type *sty = find_struct(tok->loc, tok->len);
-            if (sty) sz = sty->size;
-            tok = tok->next;
+        int sz = 4;
+        if (at_type()) {
+            Type *ty = parse_full_type();
+            if (ty) sz = ty->size;
         } else {
-            /* sizeof(expr) — try to get type from variable */
-            if (tok->kind == TK_IDENT) {
-                Var *v = find_var(tok->loc, tok->len);
-                if (v && v->ty) sz = v->ty->size;
-                else sz = 4;
-            }
             Node *e = parse_expr();
-            (void)e;
+            add_type(e);
+            if (e->ty) sz = e->ty->size;
         }
-        while (consume("*")) sz = 4; /* pointer is always 4 */
         skip(")");
         return new_num(sz);
     }
@@ -497,10 +651,7 @@ static Node *parse_unary(void)
         skip(")");
         Node *n = new_node(ND_CAST);
         n->lhs = parse_unary();
-        /* store target type in a pseudo Var for codegen to use */
-        Var *tv = calloc(1, sizeof(Var));
-        tv->ty = cast_ty;
-        n->var = tv;
+        n->ty = cast_ty; /* the node's type IS the cast target */
         return n;
     }
     return parse_postfix();
@@ -511,19 +662,14 @@ static Node *parse_postfix(void)
 {
     Node *n = parse_primary();
     while (1) {
-        /* array subscript a[i] -> *(a + i * elem_size) */
+        /* array subscript a[i] -> *(a + i), scaling handled by new_add */
         if (consume("[")) {
             Node *idx = parse_expr();
             skip("]");
-            /* scale index by element size for pointer arithmetic */
-            int elem_sz = 4;
-            if (n->var && n->var->ty)
-                elem_sz = ptr_elem_size(n->var->ty);
-            if (elem_sz > 1)
-                idx = new_binary(ND_MUL, idx, new_num(elem_sz));
-            n = new_binary(ND_ADD, n, idx);
+            n = new_add(n, idx);
             Node *deref = new_node(ND_DEREF);
             deref->lhs = n;
+            add_type(deref);
             n = deref;
             continue;
         }
@@ -547,13 +693,19 @@ static Node *parse_postfix(void)
             n = m;
             continue;
         }
-        /* postfix ++ : a++ => (tmp = a, a = a + 1, tmp) — simplified as a = a + 1 */
+        /* postfix ++/-- yields the OLD value:
+         *   a++  =>  (tmp = &a, *tmp = *tmp + 1) - 1
+         * compound_assign captures the address once (side effects in
+         * the lvalue run once); the trailing -1/+1 recovers the old
+         * value, pointer-aware via new_sub/new_add. */
         if (consume("++")) {
-            n = new_binary(ND_ASSIGN, n, new_binary(ND_ADD, n, new_num(1)));
+            n = new_sub(compound_assign(n, ND_ADD, new_num(1)), new_num(1));
+            add_type(n);
             continue;
         }
         if (consume("--")) {
-            n = new_binary(ND_ASSIGN, n, new_binary(ND_SUB, n, new_num(1)));
+            n = new_add(compound_assign(n, ND_SUB, new_num(1)), new_num(1));
+            add_type(n);
             continue;
         }
         break;
@@ -592,7 +744,10 @@ static Node *parse_primary(void)
         int len = tok->len;
         tok = tok->next;
 
-        /* L82: function call: name(...) */
+        /* L82: function call: name(...)
+         * Each argument is an ASSIGNMENT expression - parse_expr would
+         * swallow the separating commas as comma operators and collapse
+         * every multi-argument call into a single argument. */
         if (consume("(")) {
             Node *call = new_node(ND_CALL);
             snprintf(call->name, 63, "%.*s", len, name);
@@ -600,11 +755,11 @@ static Node *parse_primary(void)
             Node *cur = &head;
             int nargs = 0;
             if (!equal(")")) {
-                cur->next = parse_expr();
+                cur->next = parse_assign();
                 cur = cur->next;
                 nargs++;
                 while (consume(",")) {
-                    cur->next = parse_expr();
+                    cur->next = parse_assign();
                     cur = cur->next;
                     nargs++;
                 }
@@ -614,6 +769,11 @@ static Node *parse_primary(void)
             call->nargs = nargs;
             return call;
         }
+
+        /* enum constant: fold to a literal at parse time */
+        int ev;
+        if (find_enum_const(name, len, &ev))
+            return new_num(ev);
 
         /* L77: variable reference */
         Var *v = find_var(name, len);
@@ -688,8 +848,13 @@ static Node *parse_stmt(void)
             skip(";");
             n->init = decl;
         } else {
-            if (!equal(";"))
-                n->init = parse_expr();
+            /* expression init must be wrapped as a STATEMENT — codegen's
+             * gen_stmt(node->init) only accepts statement kinds */
+            if (!equal(";")) {
+                Node *e = new_node(ND_EXPR_STMT);
+                e->lhs = parse_expr();
+                n->init = e;
+            }
             skip(";");
         }
         if (!equal(";"))
@@ -737,10 +902,17 @@ static Node *parse_stmt(void)
         Node *case_cur = &case_head;
         Node body_head = {0};
         Node *body_cur = &body_head;
-        while (!equal("}")) {
+        while (until("}")) {
             if (consume("case")) {
                 Node *c = new_node(ND_CASE);
-                c->case_val = tok->val;
+                /* case label: integer literal, -literal, or enum constant */
+                int neg = consume("-");
+                int cv = 0;
+                if (tok->kind == TK_NUM)
+                    cv = tok->val;
+                else if (!find_enum_const(tok->loc, tok->len, &cv))
+                    error_token(tok, "case label must be a constant");
+                c->case_val = neg ? -cv : cv;
                 tok = tok->next;
                 skip(":");
                 case_cur->next = c;
@@ -748,7 +920,8 @@ static Node *parse_stmt(void)
                 /* parse statements until next case/default/} */
                 Node stmt_head = {0};
                 Node *stmt_cur = &stmt_head;
-                while (!equal("case") && !equal("default") && !equal("}")) {
+                while (tok->kind != TK_EOF && !equal("case") &&
+                       !equal("default") && !equal("}")) {
                     stmt_cur->next = parse_stmt();
                     stmt_cur = stmt_cur->next;
                 }
@@ -760,7 +933,7 @@ static Node *parse_stmt(void)
                 case_cur = c;
                 Node stmt_head = {0};
                 Node *stmt_cur = &stmt_head;
-                while (!equal("case") && !equal("}")) {
+                while (tok->kind != TK_EOF && !equal("case") && !equal("}")) {
                     stmt_cur->next = parse_stmt();
                     stmt_cur = stmt_cur->next;
                 }
@@ -776,36 +949,9 @@ static Node *parse_stmt(void)
         return n;
     }
 
-    /* enum declaration (as constants) */
-    if (consume("enum")) {
-        if (tok->kind == TK_IDENT)
-            tok = tok->next; /* skip optional enum name */
-        skip("{");
-        int enum_val = 0;
-        while (!equal("}")) {
-            char *ename = tok->loc;
-            int elen = tok->len;
-            tok = tok->next;
-            if (consume("=")) {
-                enum_val = tok->val;
-                tok = tok->next;
-            }
-            /* register as macro-like constant (create a pseudo-var) */
-            Var *ev = new_lvar(ename, elen, ty_int());
-            ev->init_val = enum_val;
-            /* We'll treat enum constants as variables initialized to their value */
-            Node *decl = new_node(ND_VAR_DECL);
-            decl->var = ev;
-            decl->lhs = new_num(enum_val);
-            snprintf(decl->name, 63, "%.*s", elen, ename);
-            /* For simplicity: skip the decl, just define the var */
-            enum_val++;
-            if (!equal("}")) consume(",");
-        }
-        skip("}");
-        skip(";");
-        return new_node(ND_BLOCK); /* empty block as placeholder */
-    }
+    /* enum declaration: registers compile-time constants */
+    if (consume("enum"))
+        return parse_enum_decl();
 
     /* L77: compound statement (block) */
     if (equal("{"))
@@ -834,7 +980,7 @@ static Node *parse_stmt(void)
                 Node init_head = {0};
                 Node *init_cur = &init_head;
                 int count = 0;
-                while (!equal("}")) {
+                while (until("}")) {
                     init_cur->next = parse_assign();
                     init_cur = init_cur->next;
                     count++;
@@ -859,18 +1005,17 @@ static Node *parse_stmt(void)
                 body_cur->next = decl;
                 body_cur = body_cur->next;
 
-                /* then: a[i] = expr for each element */
-                int elem_sz = ty->base ? ty->base->size : 4;
+                /* then: a[i] = expr for each element
+                 * (element scaling handled by type-aware new_add) */
                 int idx = 0;
                 for (Node *e = init_head.next; e && idx < arr_len; e = e->next, idx++) {
                     Node *var_ref = new_node(ND_VAR);
                     snprintf(var_ref->name, 63, "%.*s", len, name);
                     var_ref->var = v;
-                    /* scale index by element size for correct byte offset */
-                    Node *index_node = new_num(idx * elem_sz);
-                    Node *addr = new_binary(ND_ADD, var_ref, index_node);
+                    Node *addr = new_add(var_ref, new_num(idx));
                     Node *deref = new_node(ND_DEREF);
                     deref->lhs = addr;
+                    add_type(deref);
                     Node *assign = new_binary(ND_ASSIGN, deref, e);
                     Node *stmt = new_node(ND_EXPR_STMT);
                     stmt->lhs = assign;
@@ -957,66 +1102,13 @@ static Node *parse_compound(void)
     Node *block = new_node(ND_BLOCK);
     Node head = {0};
     Node *cur = &head;
-    while (!equal("}")) {
+    while (until("}")) {
         cur->next = parse_stmt();
         cur = cur->next;
     }
     skip("}");
     block->body = head.next;
     return block;
-}
-
-/*===== Function parsing =====*/
-static Node *parse_function(void)
-{
-    Node *fn = new_node(ND_FUNC);
-    cur_locals = NULL;
-
-    /* return type */
-    skip("int");
-
-    /* function name */
-    snprintf(fn->name, 63, "%.*s", tok->len, tok->loc);
-    tok = tok->next;
-
-    /* L83: parameters */
-    skip("(");
-    Node phead = {0};
-    Node *pcur = &phead;
-    int np = 0;
-    if (!equal(")") && !equal("void")) {
-        do {
-            skip("int"); /* parameter type */
-            Var *pv = new_lvar(tok->loc, tok->len, ty_int());
-            Node *p = new_node(ND_VAR);
-            snprintf(p->name, 63, "%.*s", tok->len, tok->loc);
-            p->var = pv;
-            tok = tok->next;
-            pcur->next = p;
-            pcur = p;
-            np++;
-        } while (consume(","));
-    }
-    if (equal("void")) tok = tok->next;
-    skip(")");
-    fn->params = phead.next;
-    fn->nparams = np;
-
-    /* body */
-    fn->body = parse_compound();
-
-    /* assign stack offsets to local variables */
-    int offset = 0;
-    for (Var *v = cur_locals; v; v = v->next) {
-        int sz = v->ty ? v->ty->size : 4;
-        offset += sz;
-        offset = (offset + 3) & ~3; /* align to 4 */
-        v->offset = offset;
-    }
-    fn->locals = cur_locals;
-    fn->stack_size = (offset + 15) & ~15; /* align to 16 */
-
-    return fn;
 }
 
 /* L85: parse global variable: type name [= val]; or type name[N]; */
@@ -1039,8 +1131,11 @@ static Node *parse_global_var(const char *name, int len, Type *ty)
     }
 
     v->ty = ty;
-    if (consume("="))
-        v->init_val = tok->val, tok = tok->next;
+    if (consume("=")) {
+        int neg = consume("-"); /* allow 'int g = -5;' */
+        v->init_val = neg ? -tok->val : tok->val;
+        tok = tok->next;
+    }
     skip(";");
     v->next = globals;
     globals = v;
@@ -1062,30 +1157,26 @@ Node *parse(Token *tokens)
     Node *cur = &head;
 
     nstruct_defs = 0;
+    nenum_consts = 0;
 
     while (tok->kind != TK_EOF) {
-        /* top-level struct definition: struct Name { ... }; */
-        if (equal("struct") && !find_struct(tok->next->loc, tok->next->len)) {
-            /* might be struct def followed by ';' */
-            Token *saved = tok;
-            consume("struct");
-            /* peek: if next-next is '{', this is a definition */
-            if (tok->next && equal("{") == 0) {
-                /* struct Name varname or struct Name func(...) */
-                tok = saved; /* restore */
-            } else {
-                tok = saved;
-            }
+        /* top-level enum declaration */
+        if (consume("enum")) {
+            parse_enum_decl();
+            continue;
         }
 
         /* parse type (int/char/void/struct) */
         Type *base_ty = parse_full_type();
         if (!base_ty) {
-            /* bare struct definition: struct Name { ... }; */
             if (consume(";")) continue;
             fprintf(stderr, "L%d: expected type at top level\n", tok->line);
             exit(1);
         }
+
+        /* bare struct definition at top level: struct Name { ... }; */
+        if (consume(";"))
+            continue;
 
         char *name = tok->loc;
         int len = tok->len;
@@ -1122,15 +1213,20 @@ Node *parse(Token *tokens)
 
             fn->body = parse_compound();
 
+            /* assign stack offsets: each slot [fp-offset, fp-offset+size)
+             * must start at an address aligned to the variable's own
+             * alignment (8 for pointers on LP64). fp itself is 16-aligned,
+             * so aligning the offset is sufficient. */
             int offset = 0;
             for (Var *v = cur_locals; v; v = v->next) {
                 int sz = v->ty ? v->ty->size : 4;
+                int al = (v->ty && v->ty->align) ? v->ty->align : 4;
                 offset += sz;
-                offset = (offset + 3) & ~3;
+                offset = align_to(offset, al);
                 v->offset = offset;
             }
             fn->locals = cur_locals;
-            fn->stack_size = (offset + 15) & ~15;
+            fn->stack_size = align_to(offset, 16);
 
             cur->next = fn;
             cur = cur->next;
@@ -1139,6 +1235,14 @@ Node *parse(Token *tokens)
             cur->next = parse_global_var(name, len, base_ty);
             cur = cur->next;
         }
+    }
+
+    /* error recovery lets us report multiple errors, but a program that
+     * failed to parse must never reach codegen (or exit with status 0) */
+    if (parse_errors > 0) {
+        fprintf(stderr, "%d error%s generated\n",
+                parse_errors, parse_errors > 1 ? "s" : "");
+        exit(1);
     }
 
     prog->body = head.next;

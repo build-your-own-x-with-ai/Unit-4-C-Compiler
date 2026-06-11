@@ -25,6 +25,9 @@ static int loop_depth = 0;
 static struct { int id; char *val; } strings[MAX_STRINGS];
 static int nstrings = 0;
 
+/* NOTE (teaching simplification): expression pushes move sp by 4 bytes,
+ * so sp is not kept 16-byte aligned as the RISC-V psABI requires.
+ * Our own runtime does not care; linking against a real libc would. */
 static void push(void)
 {
     printf("    addi sp, sp, -4\n");
@@ -37,9 +40,57 @@ static void pop(const char *reg)
     printf("    addi sp, sp, 4\n");
 }
 
+/* Materialize `s0 - offset` into reg. addi/lw/sw immediates are
+ * 12-bit signed (max 2047), so big frames go through t6 - a scratch
+ * register nothing else in this backend uses. */
+static void addr_of_local(const char *reg, int offset)
+{
+    if (offset <= 2047) {
+        printf("    addi %s, s0, -%d\n", reg, offset);
+    } else {
+        printf("    li t6, %d\n", offset);
+        printf("    sub %s, s0, t6\n", reg);
+    }
+}
+
+/* Store reg (width-aware) into the local at s0-offset without
+ * clobbering anything but t6. */
+static void store_local(const char *reg, int offset, int size)
+{
+    const char *op = (size == 1) ? "sb" : "sw";
+    if (offset <= 2047) {
+        printf("    %s %s, -%d(s0)\n", op, reg, offset);
+    } else {
+        addr_of_local("t6", offset);
+        printf("    %s %s, 0(t6)\n", op, reg);
+    }
+}
+
 /* forward declarations */
 static void gen_expr(Node *node);
 static void gen_stmt(Node *node);
+
+/* Load a value of type ty from the address in a0 (width follows the
+ * type: char→1 byte sign-extended via lb, int/pointer→4 bytes on RV32).
+ * Arrays and structs are used by address — no load. */
+static void load_val(Type *ty)
+{
+    if (ty && (ty->kind == TY_ARRAY || ty->kind == TY_STRUCT))
+        return;
+    if (ty && ty->size == 1)
+        printf("    lb a0, 0(a0)\n");
+    else
+        printf("    lw a0, 0(a0)\n");
+}
+
+/* Store the value in a0 (of type ty) to the address in t0. */
+static void store_val(Type *ty)
+{
+    if (ty && ty->size == 1)
+        printf("    sb a0, 0(t0)\n");
+    else
+        printf("    sw a0, 0(t0)\n");
+}
 
 /* L77: generate address of lvalue into a0 */
 static void gen_addr(Node *node)
@@ -48,12 +99,19 @@ static void gen_addr(Node *node)
         if (node->var->is_global)
             printf("    la a0, %s\n", node->var->name);
         else
-            printf("    addi a0, s0, -%d\n", node->var->offset);
+            addr_of_local("a0", node->var->offset);
         return;
     }
     /* L88: dereference as lvalue */
     if (node->kind == ND_DEREF) {
         gen_expr(node->lhs);
+        return;
+    }
+    /* L91: struct member as lvalue: base address + member offset */
+    if (node->kind == ND_MEMBER) {
+        gen_addr(node->lhs);
+        if (node->member && node->member->offset)
+            printf("    addi a0, a0, %d\n", node->member->offset);
         return;
     }
     fprintf(stderr, "codegen: not an lvalue (kind=%d)\n", node->kind);
@@ -69,15 +127,10 @@ static void gen_expr(Node *node)
         return;
     }
 
-    /* L77/L86/L87: variable load */
+    /* L77/L86/L87: variable load (width from the annotated type) */
     if (node->kind == ND_VAR) {
         gen_addr(node);
-        if (node->var && node->var->ty && node->var->ty->kind == TY_ARRAY)
-            return; /* array: address IS the value */
-        if (node->var && node->var->ty && node->var->ty->kind == TY_CHAR)
-            printf("    lb a0, 0(a0)\n");
-        else
-            printf("    lw a0, 0(a0)\n");
+        load_val(node->ty ? node->ty : (node->var ? node->var->ty : NULL));
         return;
     }
 
@@ -113,35 +166,21 @@ static void gen_expr(Node *node)
         return;
     }
 
-    /* L91: struct member access */
+    /* L91: struct member access: shared address path + typed load */
     if (node->kind == ND_MEMBER) {
-        gen_addr(node->lhs);
-        /* find member offset by name */
-        if (node->lhs->var && node->lhs->var->ty &&
-            node->lhs->var->ty->kind == TY_STRUCT) {
-            for (Member *m = node->lhs->var->ty->members; m; m = m->next) {
-                if (strcmp(m->name, node->name) == 0) {
-                    if (m->offset)
-                        printf("    addi a0, a0, %d\n", m->offset);
-                    break;
-                }
-            }
-        }
-        printf("    lw a0, 0(a0)\n");
+        gen_addr(node);
+        load_val(node->ty);
         return;
     }
 
-    /* L78/L86: assignment (char-aware) */
+    /* L78/L86: assignment (store width follows the lvalue's type) */
     if (node->kind == ND_ASSIGN) {
         gen_addr(node->lhs);
         push();
         gen_expr(node->rhs);
         pop("t0");
-        if (node->lhs->var && node->lhs->var->ty &&
-            node->lhs->var->ty->kind == TY_CHAR)
-            printf("    sb a0, 0(t0)\n");
-        else
-            printf("    sw a0, 0(t0)\n");
+        store_val(node->lhs->ty ? node->lhs->ty
+                                : (node->lhs->var ? node->lhs->var->ty : NULL));
         return;
     }
 
@@ -149,7 +188,8 @@ static void gen_expr(Node *node)
     if (node->kind == ND_VAR_DECL) {
         if (node->lhs) {
             gen_expr(node->lhs);
-            printf("    sw a0, -%d(s0)\n", node->var->offset);
+            store_local("a0", node->var->offset,
+                        (node->var && node->var->ty) ? node->var->ty->size : 4);
         }
         return;
     }
@@ -160,18 +200,20 @@ static void gen_expr(Node *node)
         return;
     }
 
-    /* L88: dereference */
+    /* L88: dereference (load width = the pointed-to type) */
     if (node->kind == ND_DEREF) {
         gen_expr(node->lhs);
-        printf("    lw a0, 0(a0)\n");
+        load_val(node->ty);
         return;
     }
 
-    /* type cast: evaluate expression, truncate if needed */
+    /* type cast: (char)x sign-extends the low byte, matching lb semantics */
     if (node->kind == ND_CAST) {
         gen_expr(node->lhs);
-        if (node->var && node->var->ty && node->var->ty->kind == TY_CHAR)
-            printf("    andi a0, a0, 0xff\n");
+        if (node->ty && node->ty->kind == TY_CHAR) {
+            printf("    slli a0, a0, 24\n");
+            printf("    srai a0, a0, 24\n");
+        }
         return;
     }
 
@@ -378,11 +420,12 @@ static void gen_stmt(Node *node)
             printf("    j .L_case_%d_%d\n", lbl, def_num);
         else
             printf("    j .L_brk_%d\n", lbl);
-        /* generate case bodies */
+        /* generate case bodies (each body is a statement LIST) */
         case_num = 0;
         for (Node *c = node->cases; c; c = c->next, case_num++) {
             printf(".L_case_%d_%d:\n", lbl, case_num);
-            gen_stmt(c->body);
+            for (Node *s = c->body; s; s = s->next)
+                gen_stmt(s);
         }
         printf(".L_brk_%d:\n", lbl);
         loop_depth--;
@@ -420,23 +463,43 @@ static void gen_stmt(Node *node)
 
 static void gen_function(Node *fn)
 {
+    if (fn->kind != ND_FUNC) return;
+
     cur_fn_name = fn->name;
-    cur_fn_stack = fn->stack_size + 16; /* +16 for ra and s0 */
+    cur_fn_stack = fn->stack_size + 16; /* +16 for ra/s0 save area */
 
     printf("\n.globl %s\n", fn->name);
     printf("%s:\n", fn->name);
 
-    /* prologue: save ra, s0; set up frame pointer */
-    printf("    addi sp, sp, -%d\n", cur_fn_stack);
-    printf("    sw ra, %d(sp)\n", cur_fn_stack - 4);
-    printf("    sw s0, %d(sp)\n", cur_fn_stack - 8);
-    printf("    addi s0, sp, %d\n", cur_fn_stack);
+    /* prologue — frame layout (high → low):
+     *   [s0-1   .. s0-stack_size]  locals (addressed as -off(s0))
+     *   [sp+8   .. sp+15]          padding
+     *   [sp+4]                     saved s0
+     *   [sp+0]                     saved ra
+     * ra/s0 are saved at the BOTTOM so they can never collide with the
+     * locals that grow down from s0 (saving at the top overlapped the
+     * first local slot and clobbered the return address). */
+    if (cur_fn_stack <= 2047) {
+        printf("    addi sp, sp, -%d\n", cur_fn_stack);
+        printf("    sw ra, 0(sp)\n");
+        printf("    sw s0, 4(sp)\n");
+        printf("    addi s0, sp, %d\n", cur_fn_stack);
+    } else {
+        printf("    li t6, %d\n", cur_fn_stack);
+        printf("    sub sp, sp, t6\n");
+        printf("    sw ra, 0(sp)\n");
+        printf("    sw s0, 4(sp)\n");
+        printf("    add s0, sp, t6\n");
+    }
 
-    /* L83: store parameters from a0-a7 to stack */
+    /* L83: store parameters from a0-a7 to stack (width-aware) */
     int i = 0;
     for (Node *p = fn->params; p && i < 8; p = p->next, i++) {
-        if (p->var)
-            printf("    sw a%d, -%d(s0)\n", i, p->var->offset);
+        if (!p->var) continue;
+        char reg[4];
+        snprintf(reg, sizeof(reg), "a%d", i);
+        store_local(reg, p->var->offset,
+                    (p->var->ty) ? p->var->ty->size : 4);
     }
 
     /* generate body */
@@ -444,9 +507,14 @@ static void gen_function(Node *fn)
 
     /* epilogue */
     printf(".L_return_%s:\n", fn->name);
-    printf("    lw ra, %d(sp)\n", cur_fn_stack - 4);
-    printf("    lw s0, %d(sp)\n", cur_fn_stack - 8);
-    printf("    addi sp, sp, %d\n", cur_fn_stack);
+    printf("    lw ra, 0(sp)\n");
+    printf("    lw s0, 4(sp)\n");
+    if (cur_fn_stack <= 2047) {
+        printf("    addi sp, sp, %d\n", cur_fn_stack);
+    } else {
+        printf("    li t6, %d\n", cur_fn_stack);
+        printf("    add sp, sp, t6\n");
+    }
     printf("    ret\n");
 }
 
@@ -474,7 +542,12 @@ void codegen_rv(Node *prog)
         printf("\n.section .rodata\n");
         for (int i = 0; i < nstrings; i++) {
             printf(".L_str_%d:\n", strings[i].id);
-            printf("    .string \"%s\"\n", strings[i].val);
+            printf("    .string ");
+            emit_escaped_string(strings[i].val);
+            printf("\n");
         }
     }
+
+    /* mark the stack non-executable (silences modern ld warnings) */
+    printf("\n.section .note.GNU-stack,\"\",@progbits\n");
 }

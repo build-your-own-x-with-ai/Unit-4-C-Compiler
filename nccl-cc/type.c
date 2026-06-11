@@ -6,17 +6,31 @@
  */
 #include "nccl_cc.h"
 
-static Type int_type_inst = { TY_INT, 4, NULL, 0, NULL };
-static Type char_type_inst = { TY_CHAR, 1, NULL, 0, NULL };
+/* L95: pointer size of the TARGET architecture (not the host).
+ * RV32/ARM32 use the ILP32 data model (pointer = 4 bytes),
+ * x86-64 uses LP64 (pointer = 8 bytes).
+ * main() must set this before parsing: sizeof, struct layout and
+ * stack offsets are all computed at parse time. */
+int target_ptr_size = 4;
+
+static Type int_type_inst = { TY_INT, 4, 4, NULL, 0, NULL };
+static Type char_type_inst = { TY_CHAR, 1, 1, NULL, 0, NULL };
 
 Type *ty_int(void) { return &int_type_inst; }
 Type *ty_char(void) { return &char_type_inst; }
+
+/* Round n up to the next multiple of align (align must be a power of 2) */
+int align_to(int n, int align)
+{
+    return (n + align - 1) & ~(align - 1);
+}
 
 Type *ptr_to(Type *base)
 {
     Type *ty = calloc(1, sizeof(Type));
     ty->kind = TY_PTR;
-    ty->size = 4;  /* 32-bit pointer */
+    ty->size = target_ptr_size;
+    ty->align = target_ptr_size;
     ty->base = base;
     return ty;
 }
@@ -26,6 +40,7 @@ Type *array_of(Type *base, int len)
     Type *ty = calloc(1, sizeof(Type));
     ty->kind = TY_ARRAY;
     ty->size = base->size * len;
+    ty->align = base->align;
     ty->base = base;
     ty->array_len = len;
     return ty;
@@ -112,7 +127,7 @@ int type_sizeof(Type *ty)
 
 /* Infer the result type of a binary addition involving pointers.
  * ptr + int → ptr, int + ptr → ptr, int + int → int */
-Type *add_type(Type *lhs, Type *rhs)
+Type *add_result_type(Type *lhs, Type *rhs)
 {
     /* decay arrays first */
     lhs = decay_array(lhs);
@@ -132,7 +147,7 @@ Type *add_type(Type *lhs, Type *rhs)
 
 /* Infer the result type of a binary subtraction involving pointers.
  * ptr - int → ptr, ptr - ptr → int (distance), int - int → int */
-Type *sub_type(Type *lhs, Type *rhs)
+Type *sub_result_type(Type *lhs, Type *rhs)
 {
     lhs = decay_array(lhs);
     rhs = decay_array(rhs);
@@ -175,4 +190,106 @@ Type *common_type(Type *a, Type *b)
     if (is_pointer_like(a)) return a;
     if (is_pointer_like(b)) return b;
     return ty_int();
+}
+
+/*===== L95: type annotation pass (chibicc-style) =====
+ *
+ * Walks the AST bottom-up and attaches a Type to every expression node.
+ * Codegen then selects load/store widths from node->ty->size instead of
+ * guessing from node->var — this is what makes *p, **pp, p->x and char*
+ * writes work on every backend, and what makes the LP64 (x86-64) backend
+ * possible at all.
+ *
+ * Re-visiting a shared subtree (compound-assignment desugaring shares
+ * nodes) is harmless: the AST is a DAG, recursion terminates, and an
+ * already-annotated node keeps its type. */
+void add_type(Node *node)
+{
+    if (!node) return;
+
+    add_type(node->lhs);
+    add_type(node->rhs);
+    add_type(node->cond);
+    add_type(node->then);
+    add_type(node->els);
+    add_type(node->init);
+    add_type(node->inc);
+    add_type(node->cond_true);
+    add_type(node->cond_false);
+
+    for (Node *n = node->body; n; n = n->next) add_type(n);
+    for (Node *n = node->args; n; n = n->next) add_type(n);
+    for (Node *n = node->cases; n; n = n->next) add_type(n);
+    for (Node *n = node->params; n; n = n->next) add_type(n);
+
+    if (node->ty) return; /* already annotated (e.g. ND_CAST set by parser) */
+
+    switch (node->kind) {
+    case ND_NUM:
+        node->ty = ty_int();
+        break;
+    case ND_VAR:
+    case ND_VAR_DECL:
+        node->ty = (node->var && node->var->ty) ? node->var->ty : ty_int();
+        break;
+    case ND_STR:
+        node->ty = ptr_to(ty_char());
+        break;
+    case ND_ADD:
+        node->ty = add_result_type(node->lhs->ty, node->rhs->ty);
+        break;
+    case ND_SUB:
+        node->ty = sub_result_type(node->lhs->ty, node->rhs->ty);
+        break;
+    case ND_ASSIGN:
+        node->ty = node->lhs->ty;
+        break;
+    case ND_ADDR:
+        /* &array decays to pointer-to-element (good enough for our subset) */
+        if (node->lhs->ty && node->lhs->ty->kind == TY_ARRAY)
+            node->ty = ptr_to(node->lhs->ty->base);
+        else
+            node->ty = ptr_to(node->lhs->ty ? node->lhs->ty : ty_int());
+        break;
+    case ND_DEREF:
+        if (node->lhs->ty && node->lhs->ty->base)
+            node->ty = node->lhs->ty->base;
+        else
+            node->ty = ty_int(); /* *int — tolerated, reads 'int' width */
+        break;
+    case ND_MEMBER: {
+        Type *t = node->lhs->ty;
+        Member *m = t ? find_member(t, node->name) : NULL;
+        if (m) {
+            node->member = m;
+            node->ty = m->ty;
+        } else {
+            node->ty = ty_int();
+        }
+        break;
+    }
+    case ND_COMMA:
+        node->ty = node->rhs->ty;
+        break;
+    case ND_COND:
+        node->ty = node->cond_true ? node->cond_true->ty : ty_int();
+        break;
+    case ND_CALL:
+        node->ty = ty_int(); /* no prototypes: every function returns int */
+        break;
+    case ND_CAST:
+        node->ty = (node->var && node->var->ty) ? node->var->ty : ty_int();
+        break;
+    case ND_NEG: case ND_NOT: case ND_BITNOT:
+    case ND_MUL: case ND_DIV: case ND_MOD:
+    case ND_EQ: case ND_NE: case ND_LT: case ND_LE: case ND_GT: case ND_GE:
+    case ND_AND: case ND_OR:
+    case ND_BITAND: case ND_BITOR: case ND_BITXOR:
+    case ND_SHL: case ND_SHR:
+        node->ty = ty_int();
+        break;
+    default:
+        /* statements (if/while/block/...) carry no type */
+        break;
+    }
 }

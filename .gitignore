@@ -1,0 +1,4 @@
+
+# compiler binary and test artifacts
+nccl-cc/nccl-cc
+*.o

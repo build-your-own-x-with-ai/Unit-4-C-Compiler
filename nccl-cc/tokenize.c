@@ -131,15 +131,24 @@ Token *tokenize(char *input)
             continue;
         }
 
-        /* L86: string literal */
+        /* L86: string literal — decode escape sequences HERE so every
+         * later stage (parser, codegen, runtime) sees the real bytes.
+         * The token's loc points to an owned, decoded buffer. */
         if (*p == '"') {
-            char *start = p++;
+            p++;
+            char *buf = malloc(strlen(p) + 1); /* decoded ≤ raw length */
+            int blen = 0;
             while (*p && *p != '"') {
-                if (*p == '\\') p++;
-                p++;
+                if (*p == '\\') {
+                    p++;
+                    buf[blen++] = (char)read_escaped_char(&p);
+                } else {
+                    buf[blen++] = *p++;
+                }
             }
             if (*p == '"') p++;
-            cur->next = new_token(TK_STRING, start + 1, p - start - 2);
+            buf[blen] = '\0';
+            cur->next = new_token(TK_STRING, buf, blen);
             cur = cur->next;
             continue;
         }
@@ -243,4 +252,28 @@ Token *tokenize(char *input)
     }
 
     return head.next;
+}
+
+/* Emit a DECODED string as a double-quoted assembly literal,
+ * re-escaping every byte GNU as cannot take raw. Counterpart of the
+ * tokenizer's escape decoding: decode once at lex time, encode once
+ * at emit time — no stage in between ever parses backslashes again. */
+void emit_escaped_string(const char *s)
+{
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        switch (*p) {
+        case '\n': printf("\\n"); break;
+        case '\t': printf("\\t"); break;
+        case '\r': printf("\\r"); break;
+        case '"':  printf("\\\""); break;
+        case '\\': printf("\\\\"); break;
+        default:
+            if (*p < 32 || *p >= 127)
+                printf("\\%03o", *p); /* octal escape for raw bytes */
+            else
+                putchar(*p);
+        }
+    }
+    putchar('"');
 }
