@@ -1,3 +1,4 @@
+// expect: 44
 #define N 41
 #define M 3
 

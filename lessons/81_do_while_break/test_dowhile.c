@@ -1,3 +1,4 @@
+// expect: 120
 int main(void) {
     int n = 1;
     int result = 1;

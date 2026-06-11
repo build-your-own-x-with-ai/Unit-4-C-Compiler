@@ -1,3 +1,4 @@
+// expect: 35
 int g = 10;
 
 int main(void) {

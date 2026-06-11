@@ -1,3 +1,4 @@
+// expect: 30
 int main(void) {
     int a[41];
     int n = 41;
