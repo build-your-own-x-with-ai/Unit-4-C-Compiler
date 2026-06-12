@@ -41,7 +41,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl -fsSL https://code-server.dev/install.sh | sh
 
 # ===== VSCode extensions =====
-RUN code-server --install-extension cnbcool.cnb-welcome \
+RUN code-server --install-extension aixy.cnb-welcome \
     && code-server --install-extension redhat.vscode-yaml \
     && code-server --install-extension llvm-vs-code-extensions.vscode-clangd \
     && code-server --install-extension mhutchie.git-graph \
