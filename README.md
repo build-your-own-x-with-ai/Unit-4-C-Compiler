@@ -51,6 +51,6 @@ make fuzz           # 差分模糊: 随机程序 × 四后端 × gcc 参照
 91. [**91_struct_support** - 结构体](./lessons/91_struct_support/)
 92. [**92_preprocessor** - 预处理器集成](./lessons/92_preprocessor/)
 93. [**93_stdlib_stubs** - 标准库桩](./lessons/93_stdlib_stubs/)
-94. [**94_arm_backend** - ARM后端](./lessons/94_arm_backend/)
+94. [**94_arm_backend** - ARM 后端](./lessons/94_arm_backend/)
 95. [**95_cross_compilation** - 交叉编译集成](./lessons/95_cross_compilation/)
 96. [**96_josephus_ring_final** - 约瑟夫环终极验证](./lessons/96_josephus_ring_final/)
