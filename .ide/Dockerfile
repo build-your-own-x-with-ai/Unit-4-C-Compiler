@@ -5,7 +5,9 @@
 #   - gcc (host): compiles nccl-cc itself
 #   - riscv64-linux-gnu-gcc: assembles + links RV32 binaries
 #   - arm-linux-gnueabihf-gcc: assembles + links ARM binaries
-#   - qemu-riscv32 / qemu-arm: user-mode emulators
+#   - aarch64-linux-gnu-gcc: assembles + links AArch64 binaries
+#   - qemu-riscv32 / qemu-arm / qemu-aarch64: user-mode emulators
+#   - qemu-system-riscv32: full-system emulator (bare-metal backend)
 #   - code-server: WebIDE (triggers CNB single-container mode)
 #   - clangd: C/C++ intelligent code completion
 #   - gdb-multiarch: multi-architecture debugger
@@ -25,8 +27,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     # ARM cross-compilation toolchain
     gcc-arm-linux-gnueabihf \
     binutils-arm-linux-gnueabihf \
-    # QEMU user-mode emulators (provides qemu-riscv32 + qemu-arm commands)
+    # QEMU user-mode emulators (provides qemu-riscv32 + qemu-arm + qemu-aarch64)
+    gcc-aarch64-linux-gnu \
+    binutils-aarch64-linux-gnu \
     qemu-user \
+    # QEMU full-system emulator for RISC-V bare-metal backend
+    qemu-system-misc \
     # Multi-arch debugger (supports RISC-V and ARM)
     gdb-multiarch \
     # C/C++ language server for code intelligence
@@ -53,5 +59,7 @@ ENV LANGUAGE=C.UTF-8
 
 # Verify critical tools are available
 RUN riscv64-linux-gnu-gcc --version && qemu-riscv32 --version
+RUN aarch64-linux-gnu-gcc --version && qemu-aarch64 --version
+RUN qemu-system-riscv32 --version
 
 WORKDIR /workspace
